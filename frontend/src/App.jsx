@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react"
+import CombinedAnalysis from './CombinedAnalysis'
 import axios from "axios"
 import { PieChart, Pie, Cell, BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from "recharts"
 
@@ -214,6 +215,7 @@ export default function App({ user, token, onLogout }) {
     { id: "nlp", label: "🧠 NLP Engine" },
     { id: "upload", label: "📤 Upload" },
     { id: "history", label: "📋 History" },
+          { id: "combined", label: "📊 Mapping + Gap" },
   ]
 
   const selectStyle = {
@@ -744,6 +746,8 @@ export default function App({ user, token, onLogout }) {
             )}
           </div>
         )}
+
+        {activeTab === "combined" && <CombinedAnalysis />}
 
         {/* HISTORY */}
         {activeTab === "history" && (

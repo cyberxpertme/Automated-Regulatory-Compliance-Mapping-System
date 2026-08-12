@@ -52,3 +52,6 @@ def root():
 @app.get("/health")
 def health():
     return {"status": "healthy", "version": "6.0.0"}
+
+from routes.combined_analysis import router as combined_router
+app.include_router(combined_router)

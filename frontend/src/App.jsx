@@ -238,9 +238,14 @@ export default function App({ user, token, onLogout }) {
             <div style={{ color: "#94a3b8", fontSize: "0.75rem" }}>{user?.role}</div>
           </div>
           <button onClick={onLogout} style={{ background: "#7f1d1d", color: "#fca5a5", padding: "8px 14px", borderRadius: "8px", border: "none", cursor: "pointer", fontSize: "0.8rem" }}>Logout</button>
-          <button onClick={downloadReport} disabled={downloading}
+          <button
+            onClick={() => {
+              const el = document.getElementById('combined-download-btn')
+              if (el) el.click()
+              else alert("Please go to Mapping + Gap tab and upload files first.")
+            }}
             style={{ background: "#22c55e", color: "#0f172a", padding: "10px 18px", borderRadius: "8px", border: "none", cursor: "pointer", fontWeight: "bold", fontSize: "0.85rem" }}>
-            {downloading ? "⏳..." : "📄 Download Report"}
+            📄 Download Combined Report
           </button>
         </div>
       </div>

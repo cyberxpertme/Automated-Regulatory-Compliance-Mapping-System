@@ -53,7 +53,7 @@ export default function CombinedAnalysis() {
       const url = window.URL.createObjectURL(new Blob([res.data]))
       const link = document.createElement("a")
       link.href = url
-      link.setAttribute("download", `compliance_report_${Date.now()}.pdf`)
+      link.setAttribute("download", `compliance_gap_report_${Date.now()}.pdf`)
       document.body.appendChild(link)
       link.click()
       link.remove()
@@ -105,7 +105,7 @@ export default function CombinedAnalysis() {
           </button>
 
           {result && (
-            <button onClick={handleDownloadReport} disabled={downloading}
+            <button id="combined-download-btn" onClick={handleDownloadReport} disabled={downloading}
               style={{ background: "#22c55e", color: "#0f172a", padding: "12px 28px",
                 borderRadius: "8px", border: "none", cursor: "pointer", fontWeight: "bold", fontSize: "0.95rem" }}>
               {downloading ? "⏳ Generating..." : "📄 Download Combined PDF Report"}

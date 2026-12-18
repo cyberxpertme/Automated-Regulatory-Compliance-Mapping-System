@@ -45,19 +45,61 @@ LIGHT_GRAY  = HexColor('#CBD5E1')
 DARK_GRAY   = HexColor('#334155')
 WHITE       = white
 
-def extract_pdf_text(file_bytes, filename):
-    text = ""
+import hashlib, json, os, pickle, re
+import numpy as np
+
+_CACHE_DIR = os.path.expanduser("~/.cache/compliance-mapper")
+os.makedirs(_CACHE_DIR, exist_ok=True)
+_ALGO = "v2-" + hashlib.sha1((str(THRESHOLD) + ",".join(KEYWORDS)).encode()).hexdigest()[:8]
+
+def _h(*parts):
+    m = hashlib.sha1()
+    for p in parts:
+        m.update(p if isinstance(p, bytes) else str(p).encode("utf-8", "ignore"))
+        m.update(b"|")
+    return m.hexdigest()
+
+def _cache_get(key):
     try:
-        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
-            for page in pdf.pages:
+        with open(os.path.join(_CACHE_DIR, key + ".pkl"), "rb") as f:
+            return pickle.load(f)
+    except Exception:
+        return None
+
+def _cache_put(key, value):
+    try:
+        with open(os.path.join(_CACHE_DIR, key + ".pkl"), "wb") as f:
+            pickle.dump(value, f)
+    except Exception:
+        pass
+
+def extract_pdf_text(file_bytes, filename):
+    key = _h("pdf", _ALGO, file_bytes)
+    text = _cache_get(key)
+    if text is None:
+        try:
+            try:
                 try:
-                    t = page.extract_text()
-                    if t: text += t + "\n"
-                except: continue
-    except Exception as e:
-        raise HTTPException(400, detail=f"Cannot read '{filename}': {str(e)[:100]}")
-    if not text.strip():
-        raise HTTPException(400, detail=f"No readable text in '{filename}'. Use text-based PDF.")
+                    import pymupdf as fitz  # PyMuPDF: much faster than pdfplumber
+                except ImportError:
+                    import fitz
+                with fitz.open(stream=file_bytes, filetype="pdf") as d:
+                    text = "\n".join(page.get_text() for page in d)
+            except ImportError:
+                text = ""
+                with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+                    for page in pdf.pages:
+                        try:
+                            t = page.extract_text()
+                            if t:
+                                text += t + "\n"
+                        except Exception:
+                            continue
+        except Exception as e:
+            raise HTTPException(400, detail=f"Cannot read '{filename}': {str(e)[:100]}")
+        if not text.strip():
+            raise HTTPException(400, detail=f"No readable text in '{filename}'. Use text-based PDF.")
+        _cache_put(key, text)
     return text
 
 def extract_excel_questions(file_bytes):
@@ -87,140 +129,128 @@ def extract_excel_questions(file_bytes):
         raise HTTPException(400, detail="No questions found. Check column headers: Code, Category, Question")
     return questions
 
+def _chunks(text, size=40000):
+    buf, n = [], 0
+    for part in re.split(r"(?<=[.;:])\n", text):
+        buf.append(part)
+        n += len(part)
+        if n >= size:
+            yield "\n".join(buf)
+            buf, n = [], 0
+    if buf:
+        yield "\n".join(buf)
+
 def extract_clauses(text):
-    doc = nlp(text)
-    return [s.text.strip() for s in doc.sents
-            if len(s.text.split()) >= 5
-            and any(k in s.text.lower() for k in KEYWORDS)]
+    key = _h("clauses", _ALGO, text)
+    out = _cache_get(key)
+    if out is not None:
+        return out
+    out = []
+    nlp.max_length = max(nlp.max_length, 2000000)
+    skip = [p for p in ("tagger", "attribute_ruler", "lemmatizer", "ner") if p in nlp.pipe_names]
+    with nlp.select_pipes(disable=skip):  # sentence splitting only needs the parser
+        for doc in nlp.pipe(_chunks(text), batch_size=2):
+            for s in doc.sents:
+                t = re.sub(r"\s+", " ", s.text).strip()
+                if len(t.split()) >= 5 and any(k in t.lower() for k in KEYWORDS):
+                    out.append(t)
+    _cache_put(key, out)
+    return out
 
-def tfidf_sim(query, candidates):
-    if not candidates: return 0.0
+def conf(s):
+    return round(min(0.5 + s * 0.49, 0.99), 2)
+
+def _tfidf(texts):
     try:
-        v = TfidfVectorizer(stop_words='english', ngram_range=(1,2))
-        m = v.fit_transform([query]+candidates)
-        return float(max(cosine_similarity(m[0:1], m[1:])[0]))
-    except: return 0.0
+        return TfidfVectorizer(stop_words="english", ngram_range=(1, 2)).fit_transform(texts)
+    except ValueError:  # empty vocabulary
+        return None
 
-def conf(s): return round(min(0.5 + s * 0.49, 0.99), 2)
+def _best(X, q, c):
+    """Highest cosine similarity of every row in slice q against the rows in slice c."""
+    n = q.stop - q.start
+    if X is None or n <= 0 or c.stop <= c.start:
+        return np.zeros(max(n, 0))
+    m = (X[q] @ X[c].T).max(axis=1)
+    return np.asarray(m.todense() if hasattr(m, "todense") else m).ravel()
 
 def run_mapping(t1, t2, n1, n2):
-    c1 = extract_clauses(t1)
-    c2 = extract_clauses(t2)
-
-    # PDF1 clauses matched against PDF2
-    pdf1_results = []
-    for clause in c1[:50]:
-        cv = conf(tfidf_sim(clause, c2))
-        matched = cv >= THRESHOLD
-        pdf1_results.append({
-            "source": n1,
-            "clause": clause[:400],
-            "confidence": cv,
-            "covered": matched
-        })
-
-    # PDF2 clauses matched against PDF1
-    pdf2_results = []
-    for clause in c2[:50]:
-        cv = conf(tfidf_sim(clause, c1))
-        matched = cv >= THRESHOLD
-        pdf2_results.append({
-            "source": n2,
-            "clause": clause[:400],
-            "confidence": cv,
-            "covered": matched
-        })
-
-    all_results = pdf1_results + pdf2_results
-
-    # ── CONSISTENT statistics ──────────────────────────────
-    total_pdf1 = len(pdf1_results)
-    total_pdf2 = len(pdf2_results)
-    total_all  = total_pdf1 + total_pdf2
-
-    matched_pdf1 = sum(1 for r in pdf1_results if r["covered"])   # PDF1 clauses found in PDF2
-    matched_pdf2 = sum(1 for r in pdf2_results if r["covered"])   # PDF2 clauses found in PDF1
-
-    only_pdf1  = total_pdf1 - matched_pdf1   # in PDF1, not found in PDF2
-    only_pdf2  = total_pdf2 - matched_pdf2   # in PDF2, not found in PDF1
-    both_count = matched_pdf1                 # clauses from PDF1 that matched PDF2
-
-    # Coverage = matched PDF1 clauses / total PDF1 clauses
-    coverage_pct = round(matched_pdf1 / max(total_pdf1, 1) * 100, 1)
-
-    # Verify: both + only_pdf1 + only_pdf2 must equal total
-    # both_count + only_pdf1 = total_pdf1 ✅
-    # matched_pdf2 + only_pdf2 = total_pdf2 ✅
-
-    return {
+    key = _h("map", _ALGO, t1, t2, n1, n2)
+    hit = _cache_get(key)
+    if hit is not None:
+        return hit
+    c1, c2 = extract_clauses(t1), extract_clauses(t2)
+    X = _tfidf(c1 + c2)
+    k1, k2 = min(len(c1), 50), min(len(c2), 50)
+    s1 = _best(X, slice(0, k1), slice(len(c1), len(c1) + len(c2)))
+    s2 = _best(X, slice(len(c1), len(c1) + k2), slice(0, len(c1)))
+    pdf1 = [{"source": n1, "clause": c[:400], "confidence": conf(float(s)),
+             "covered": conf(float(s)) >= THRESHOLD} for c, s in zip(c1[:k1], s1)]
+    pdf2 = [{"source": n2, "clause": c[:400], "confidence": conf(float(s)),
+             "covered": conf(float(s)) >= THRESHOLD} for c, s in zip(c2[:k2], s2)]
+    total1, total2 = len(pdf1), len(pdf2)
+    matched1 = sum(1 for r in pdf1 if r["covered"])
+    matched2 = sum(1 for r in pdf2 if r["covered"])
+    cov = round(matched1 / max(total1, 1) * 100, 1)
+    res = {
         "n1": n1, "n2": n2,
-        "total_pdf1_clauses": total_pdf1,
-        "total_pdf2_clauses": total_pdf2,
-        "total_all_clauses": total_all,
-        "matched_in_pdf2": matched_pdf1,   # PDF1 clauses found in PDF2
-        "matched_in_pdf1": matched_pdf2,   # PDF2 clauses found in PDF1
-        "only_pdf1": only_pdf1,
-        "only_pdf2": only_pdf2,
-        "coverage_pct": f"{coverage_pct}%",
-        "results": all_results
+        "total_pdf1_clauses": total1, "total_pdf2_clauses": total2,
+        "total_all_clauses": total1 + total2,
+        "matched_in_pdf2": matched1, "matched_in_pdf1": matched2,
+        "only_pdf1": total1 - matched1, "only_pdf2": total2 - matched2,
+        "coverage_pct": f"{cov}%",
+        "results": pdf1 + pdf2,
     }
+    _cache_put(key, res)
+    return res
 
 def run_gap(questions, t1, t2, n1, n2):
-    c1 = extract_clauses(t1)
-    c2 = extract_clauses(t2)
+    key = _h("gap", _ALGO, json.dumps(questions, sort_keys=True), t1, t2, n1, n2)
+    hit = _cache_get(key)
+    if hit is not None:
+        return hit
+    c1, c2 = extract_clauses(t1), extract_clauses(t2)
+    qs = questions[:150]
+    nq, a, b = len(qs), len(c1), len(c2)
+    X = _tfidf([q["question"] for q in qs] + c1 + c2)
+    s1 = _best(X, slice(0, nq), slice(nq, nq + a))
+    s2 = _best(X, slice(0, nq), slice(nq + a, nq + a + b))
     analyzed, cats = [], {}
     cb = cp1 = cp2 = gaps = 0
-
-    for q in questions[:150]:
-        v1 = conf(tfidf_sim(q["question"], c1))
-        v2 = conf(tfidf_sim(q["question"], c2))
-        in1 = v1 >= THRESHOLD
-        in2 = v2 >= THRESHOLD
-
-        if in1 and in2:   status = "✅ Both Covered"; cb  += 1
-        elif in1:          status = f"⚠️ Only {n1}";  cp1 += 1
-        elif in2:          status = f"⚠️ Only {n2}";  cp2 += 1
-        else:              status = "❌ Gap";           gaps+= 1
-
+    for q, x1, x2 in zip(qs, s1, s2):
+        in1 = conf(float(x1)) >= THRESHOLD
+        in2 = conf(float(x2)) >= THRESHOLD
+        if in1 and in2:
+            status = "✅ Both Covered"; cb += 1
+        elif in1:
+            status = f"⚠️ Only {n1}"; cp1 += 1
+        elif in2:
+            status = f"⚠️ Only {n2}"; cp2 += 1
+        else:
+            status = "❌ Gap"; gaps += 1
         cat = q["category"]
         if cat not in cats:
-            cats[cat] = {"total":0,"covered_both":0,"partial":0,"gaps":0}
+            cats[cat] = {"total": 0, "covered_both": 0, "partial": 0, "gaps": 0}
         cats[cat]["total"] += 1
-        if in1 and in2:   cats[cat]["covered_both"] += 1
-        elif in1 or in2:  cats[cat]["partial"]      += 1
-        else:             cats[cat]["gaps"]          += 1
-
-        analyzed.append({
-            "code": q["code"],
-            "category": q["category"],
-            "question": q["question"],
-            "status": status
-        })
-
+        if in1 and in2:
+            cats[cat]["covered_both"] += 1
+        elif in1 or in2:
+            cats[cat]["partial"] += 1
+        else:
+            cats[cat]["gaps"] += 1
+        analyzed.append({"code": q["code"], "category": q["category"],
+                         "question": q["question"], "status": status})
     total = len(analyzed)
-    # ── CONSISTENT gap statistics ─────────────────────────
-    # total = cb + cp1 + cp2 + gaps  ← always true
     covered_any = cb + cp1 + cp2
-    coverage_pct = round(covered_any / max(total, 1) * 100, 1)
-
-    # Category coverage %
+    cov = round(covered_any / max(total, 1) * 100, 1)
     for cat in cats:
         v = cats[cat]
         v["coverage_pct"] = round((v["covered_both"] + v["partial"]) / max(v["total"], 1) * 100, 1)
-
-    return {
-        "total": total,
-        "covered_both": cb,
-        "covered_pdf1_only": cp1,
-        "covered_pdf2_only": cp2,
-        "gaps": gaps,
-        "covered_any": covered_any,
-        "coverage_pct": f"{coverage_pct}%",
-        # verify: cb + cp1 + cp2 + gaps == total
-        "verify_sum": cb + cp1 + cp2 + gaps,
-        "cats": cats,
-        "details": analyzed
-    }
+    res = {"total": total, "covered_both": cb, "covered_pdf1_only": cp1, "covered_pdf2_only": cp2,
+           "gaps": gaps, "covered_any": covered_any, "coverage_pct": f"{cov}%",
+           "verify_sum": cb + cp1 + cp2 + gaps, "cats": cats, "details": analyzed}
+    _cache_put(key, res)
+    return res
 
 def build_report(mapping, gap, n1, n2):
     buffer = BytesIO()
